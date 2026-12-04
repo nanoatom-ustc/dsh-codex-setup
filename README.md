@@ -28,7 +28,7 @@ flowchart LR
 前置条件：
 - Python `>= 3.10`（纯标准库，**零第三方依赖**）
 - DeepSeek Harness `>= 0.2.0-rc.2`（若未安装，运行脚本会自动提醒并给出官方下载地址：`https://github.com/deepseek-ai/deepseek-harness/releases`）
-- **[ego(lite)](https://lite.ego.app/) 浏览器**（默认用于 OAuth 登录，方便继承已有浏览器登录态并与 AI Agent 协同；若未安装，脚本会自动提醒下载或 `winget install -e --id CitroLabs.EgoLite`，并可按需回退到系统默认浏览器）
+- **[ego(lite)](https://lite.ego.app/) 浏览器**（默认用于 OAuth 登录，方便继承已有浏览器登录态并与 AI Agent 协同；若未安装或无法自动弹出，脚本会提醒安装并直接输出完整的 Codex 验证链接，同时保持本地回调监听）
 - 可访问 `auth.openai.com` 与 `chatgpt.com` 的网络环境（或本地 HTTP 代理）
 
 ### 1. 检查当前电脑状态（只读，自动脱敏）
@@ -67,7 +67,7 @@ python -B setup_dsh_codex.py setup \
   --apply
 ```
 
-执行 `--login` 时，脚本会自动监听 `localhost:1455`（或 `1457`）回调并默认拉起 **ego(lite)** 打开 OpenAI OAuth 授权页（若本机未安装 ego(lite)，会自动打印安装提醒并回退到系统默认浏览器）；你在浏览器确认登录授权后，脚本自动换票写入 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），**无需再手动打开 DSH 的「设置 → 订阅 → 连接」**。最后重启 DSH 即可使用。
+执行 `--login` 时，脚本会自动监听 `localhost:1455`（或 `1457`）回调并默认拉起 **ego(lite)** 打开 OpenAI OAuth 授权页；若未安装 ego(lite) 或无法自动弹出窗口，脚本不会自作主张弹其他浏览器，而是**直接醒目打印完整验证链接**并继续等待本地回调——你复制到 ego(lite)（或任意已登录浏览器）打开并完成授权后，脚本自动换票写入 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），**无需再手动打开 DSH 的「设置 → 订阅 → 连接」**。最后重启 DSH 即可使用。
 
 > 也可以随时单独运行登录命令（默认使用 ego(lite)）：
 > ```bash

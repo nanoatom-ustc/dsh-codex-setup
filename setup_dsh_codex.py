@@ -29,7 +29,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 PLUGIN_NAME = "dsh-plugin-subscriptions"
 DSH_REPO_URL = "https://github.com/deepseek-ai/deepseek-harness"
@@ -649,22 +649,31 @@ def exchange_codex_code(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def open_in_browser(url: str, browser: str | None) -> str:
-    """Open OAuth URL in requested browser (egolite by default; edge / chrome / custom / default)."""
+def open_in_browser(url: str, browser: str | None) -> tuple[str | None, str | None]:
+    """Try to open OAuth URL in requested browser.
+
+    Returns `(launched_by, failure_reason)`.
+    When `egolite` (default) is requested and unavailable or fails to launch,
+    does NOT pop up another browser — returns `(None, reason)` so the caller
+    displays the verification URL directly while keeping the callback server alive.
+    """
     choice = (browser or DEFAULT_BROWSER).strip()
     key = choice.lower()
 
     if key in {"egolite", "ego", "ego-lite"}:
         ego = find_egolite()
         if ego["browser_exe"]:
-            subprocess.Popen(
-                [ego["browser_exe"], url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-            return ego["browser_exe"]
-        print_missing_egolite_notice()
-        print("Falling back to system default browser for this login...")
-        webbrowser.open(url, new=2)
-        return "system default browser (fallback)"
+            try:
+                subprocess.Popen(
+                    [ego["browser_exe"], url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                return ego["browser_exe"], None
+            except OSError as exc:
+                return None, f"failed to launch ego(lite): {exc}"
+        if not ego["installed"]:
+            print_missing_egolite_notice()
+            return None, "ego(lite) is not installed"
+        return None, "ego(lite) browser executable not found (only ego-browser CLI detected)"
 
     if key != "default":
         exe: str | None = None
@@ -678,11 +687,20 @@ def open_in_browser(url: str, browser: str | None) -> str:
         if exe is None and Path(choice).is_file():
             exe = choice
         if exe:
-            subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return exe
+            try:
+                subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return exe, None
+            except OSError as exc:
+                return None, f"failed to launch {choice}: {exc}"
+        return None, f"browser '{choice}' not found"
 
-    webbrowser.open(url, new=2)
-    return "system default browser"
+    try:
+        opened = webbrowser.open(url, new=2)
+    except Exception as exc:
+        return None, f"failed to open system default browser: {exc}"
+    if opened:
+        return "system default browser", None
+    return None, "system default browser did not report success"
 
 
 def cmd_login(
@@ -771,10 +789,15 @@ def cmd_login(
                 result["code"] = (qs.get("code") or [None])[0]
                 done.set()
         else:
-            launcher = open_in_browser(auth_url, browser)
-            print(f"Opened authorization page in: {launcher}")
-            print("If the browser did not open, visit this URL manually:")
-            print(auth_url)
+            launcher, reason = open_in_browser(auth_url, browser)
+            if launcher:
+                print(f"Opened authorization page in: {launcher}")
+                print("\nVerification URL (backup, copy if the browser window did not appear):")
+                print(auth_url)
+            else:
+                print(f"\n[!] Could not open browser automatically ({reason}).")
+                print("    Please copy and open this verification URL in ego(lite) (or any logged-in browser):")
+                print(f"\n{auth_url}\n")
 
         print(f"\nWaiting for OAuth callback (timeout {timeout_sec}s)...")
         if not done.wait(timeout=timeout_sec):

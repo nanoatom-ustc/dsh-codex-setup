@@ -152,7 +152,8 @@ class TestSetupDshCodex(unittest.TestCase):
         self.assertEqual(rc2, 2)
         self.assertIn(mod.DSH_RELEASES_URL, buf2.getvalue())
 
-    def test_open_in_browser_defaults_to_egolite_and_falls_back_with_notice(self) -> None:
+    def test_open_in_browser_egolite_launch_and_no_unwanted_fallback(self) -> None:
+        # 1. ego(lite) installed and launches cleanly
         with (
             mock.patch.object(
                 mod,
@@ -161,10 +162,12 @@ class TestSetupDshCodex(unittest.TestCase):
             ),
             mock.patch.object(mod.subprocess, "Popen") as mock_popen,
         ):
-            launched = mod.open_in_browser("https://example.com/auth", None)
+            launched, reason = mod.open_in_browser("https://example.com/auth", None)
         self.assertEqual(launched, "/opt/ego/ego")
+        self.assertIsNone(reason)
         mock_popen.assert_called_once()
 
+        # 2. ego(lite) missing: prints install reminder, returns (None, reason), does NOT open other browser
         buf = io.StringIO()
         with (
             mock.patch.object(
@@ -175,10 +178,26 @@ class TestSetupDshCodex(unittest.TestCase):
             mock.patch.object(mod.webbrowser, "open") as mock_wb,
             redirect_stdout(buf),
         ):
-            launched2 = mod.open_in_browser("https://example.com/auth", "egolite")
-        self.assertIn("fallback", launched2)
+            launched2, reason2 = mod.open_in_browser("https://example.com/auth", "egolite")
+        self.assertIsNone(launched2)
+        self.assertIn("not installed", reason2 or "")
         self.assertIn(mod.EGOLITE_DOWNLOAD_URL, buf.getvalue())
-        mock_wb.assert_called_once_with("https://example.com/auth", new=2)
+        mock_wb.assert_not_called()
+
+        # 3. ego(lite) executable fails to launch (OSError): caught cleanly, no fallback browser
+        with (
+            mock.patch.object(
+                mod,
+                "find_egolite",
+                return_value={"installed": True, "browser_exe": "/opt/ego/ego", "cli_path": None},
+            ),
+            mock.patch.object(mod.subprocess, "Popen", side_effect=OSError("launch blocked")),
+            mock.patch.object(mod.webbrowser, "open") as mock_wb2,
+        ):
+            launched3, reason3 = mod.open_in_browser("https://example.com/auth", "egolite")
+        self.assertIsNone(launched3)
+        self.assertIn("failed to launch ego(lite)", reason3 or "")
+        mock_wb2.assert_not_called()
 
     def test_setup_dry_run_does_not_modify_files(self) -> None:
         proxy_path = self.dsh_home / "plugins" / "subscriptions" / "proxy.json"
