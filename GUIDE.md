@@ -7,6 +7,7 @@
 ## 一、前置条件
 
 1. **DeepSeek Harness 版本**：要求 `>= 0.2.0-rc.2`（桌面版或 `dsh web` 均可）。
+   - 若电脑尚未安装 DeepSeek Harness，请先从官方 Releases 下载安装：https://github.com/deepseek-ai/deepseek-harness/releases ，安装后启动一次以初始化 `~/.dsh`。
 2. **网络环境**：可访问 `auth.openai.com` 与 `chatgpt.com`。如使用本地 HTTP 代理（例如 `http://127.0.0.1:7897`），请确认代理已开启 HTTP 混合端口（插件不支持 SOCKS 代理）。
 3. **ChatGPT 订阅账号**：已开通含 Codex 额度的 ChatGPT 订阅（如 Plus / Pro / ProLite）。
 

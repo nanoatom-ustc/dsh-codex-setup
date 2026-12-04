@@ -10,21 +10,31 @@ pass `--apply` to perform actual changes (existing config files are backed up fi
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
+import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PLUGIN_NAME = "dsh-plugin-subscriptions"
+DSH_REPO_URL = "https://github.com/deepseek-ai/deepseek-harness"
+DSH_RELEASES_URL = "https://github.com/deepseek-ai/deepseek-harness/releases"
+
 DEFAULT_PROXY_BYPASS = ["localhost", "127.0.0.1"]
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_REASONING_EFFORT = "medium"
@@ -36,11 +46,39 @@ DEFAULT_VISIBLE_MODELS = [
     "gpt-6-astra",
 ]
 
+# OpenAI OAuth constants matching `dsh-plugin-subscriptions` / official Codex CLI
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
+CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
+CODEX_SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke"
+CODEX_CALLBACK_PATH = "/auth/callback"
+CODEX_CALLBACK_PORTS = (1455, 1457)
+
 COMMON_WINDOWS_DSH_CLI_PATHS = [
     Path.home() / r"AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd",
     Path(r"C:\Program Files\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"),
     Path(r"D:\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd"),
 ]
+
+COMMON_WINDOWS_BROWSERS: dict[str, list[Path]] = {
+    "edge": [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    ],
+    "chrome": [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path.home() / r"AppData\Local\Google\Chrome\Application\chrome.exe",
+    ],
+}
+
+OAUTH_SUCCESS_HTML = (
+    "<!doctype html><html><head><meta charset='utf-8'><title>Login successful</title></head>"
+    "<body style='font-family:sans-serif;padding:2rem'>"
+    "<h1>Codex login successful</h1>"
+    "<p>Credentials have been saved to DeepSeek Harness. You can close this tab now.</p>"
+    "</body></html>"
+)
 
 
 def resolve_dsh_home(dsh_home: str | None = None) -> Path:
@@ -64,6 +102,14 @@ def find_dsh_cli(explicit: str | None = None) -> str | None:
             if candidate.is_file():
                 return str(candidate)
     return None
+
+
+def print_missing_dsh_notice() -> None:
+    print("\n[!] DeepSeek Harness (DSH) does not appear to be installed on this machine.")
+    print(f"    Download latest release : {DSH_RELEASES_URL}")
+    print(f"    Project homepage        : {DSH_REPO_URL}")
+    print("    After installing, launch DeepSeek Harness once to initialize ~/.dsh,")
+    print("    then re-run this script (or pass --dsh-cli <path-to-dsh>).")
 
 
 def read_json_safe(path: Path) -> tuple[Any | None, str | None]:
@@ -247,6 +293,7 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
     sub_dir = dsh_home / "plugins" / "subscriptions"
     profiles = discover_profiles(dsh_home)
     profile_infos = [inspect_profile(dsh_home, name) for name in profiles]
+    dsh_cli = find_dsh_cli(explicit_cli)
 
     proxy_data, proxy_err = read_json_safe(sub_dir / "proxy.json")
     if isinstance(proxy_data, dict):
@@ -275,7 +322,9 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
 
     return {
         "dsh_home": str(dsh_home),
-        "dsh_cli": find_dsh_cli(explicit_cli),
+        "dsh_cli": dsh_cli,
+        "dsh_installed": bool(dsh_cli) or len(profile_infos) > 0,
+        "dsh_download_url": DSH_RELEASES_URL,
         "profiles": profile_infos,
         "auth": inspect_codex_auth(dsh_home),
         "proxy": proxy_safe,
@@ -287,7 +336,10 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
 
 def print_status(status: dict[str, Any]) -> None:
     print(f"DSH Home : {status['dsh_home']}")
-    print(f"DSH CLI  : {status['dsh_cli'] or '(not detected; specify with --dsh-cli)'}")
+    print(f"DSH CLI  : {status['dsh_cli'] or '(not detected)'}")
+    if not status.get("dsh_installed"):
+        print_missing_dsh_notice()
+
     print("\n[Profiles]")
     if not status["profiles"]:
         print("  (no initialized DSH profiles found)")
@@ -340,18 +392,26 @@ def print_status(status: dict[str, Any]) -> None:
     print(f"  Visible models : {', '.join(visible) if visible else '(all by default)'}")
 
 
-def cmd_check_proxy(dsh_home: Path, explicit_proxy: str | None) -> int:
-    proxy_url = explicit_proxy
-    if not proxy_url:
-        proxy_data, _ = read_json_safe(dsh_home / "plugins" / "subscriptions" / "proxy.json")
-        if isinstance(proxy_data, dict) and proxy_data.get("enabled"):
-            proxy_url = proxy_data.get("url")
+def resolve_effective_proxy(dsh_home: Path, explicit_proxy: str | None) -> str | None:
+    if explicit_proxy:
+        return explicit_proxy
+    proxy_data, _ = read_json_safe(dsh_home / "plugins" / "subscriptions" / "proxy.json")
+    if isinstance(proxy_data, dict) and proxy_data.get("enabled") and proxy_data.get("url"):
+        return str(proxy_data["url"])
+    return None
 
-    target = "https://auth.openai.com/.well-known/openid-configuration"
+
+def build_url_opener(proxy_url: str | None) -> urllib.request.OpenerDirector:
     handlers: list[Any] = []
     if proxy_url:
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener = urllib.request.build_opener(*handlers)
+    return urllib.request.build_opener(*handlers)
+
+
+def cmd_check_proxy(dsh_home: Path, explicit_proxy: str | None) -> int:
+    proxy_url = resolve_effective_proxy(dsh_home, explicit_proxy)
+    target = "https://auth.openai.com/.well-known/openid-configuration"
+    opener = build_url_opener(proxy_url)
     req = urllib.request.Request(target, headers={"User-Agent": f"dsh-codex-helper/{__version__}"})
     print(f"Target : {target}")
     print(f"Proxy  : {proxy_url or '(direct / system env)'}")
@@ -369,6 +429,318 @@ def cmd_check_proxy(dsh_home: Path, explicit_proxy: str | None) -> int:
         return 1
 
 
+# ---------------------------------------------------------------------------
+# Codex OAuth 2.0 + PKCE login (compatible with dsh-plugin-subscriptions)
+# ---------------------------------------------------------------------------
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def create_pkce_pair() -> tuple[str, str]:
+    verifier = _b64url(secrets.token_bytes(32))
+    challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+    return verifier, challenge
+
+
+def decode_jwt_payload(token: str) -> dict[str, Any]:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return {}
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def build_codex_authorize_url(redirect_uri: str, state: str, challenge: str) -> str:
+    params = urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": CODEX_CLIENT_ID,
+            "redirect_uri": redirect_uri,
+            "scope": CODEX_SCOPE,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "id_token_add_organizations": "true",
+            "codex_cli_simplified_flow": "true",
+            "originator": "codex_cli_rs",
+        }
+    )
+    return f"{CODEX_AUTHORIZE_URL}?{params}"
+
+
+def build_codex_session(tokens: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Build (account_key, session_dict) matching `dsh-plugin-subscriptions` auth.json schema."""
+    access_token = tokens.get("access_token")
+    refresh_token = tokens.get("refresh_token")
+    id_token = tokens.get("id_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise RuntimeError("Codex token endpoint returned no access_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise RuntimeError("Codex token endpoint returned no refresh_token")
+
+    now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
+    expires_in = tokens.get("expires_in")
+    if isinstance(expires_in, (int, float)) and expires_in > 0:
+        expires_at = now_ms + int(expires_in * 1000)
+    else:
+        exp = decode_jwt_payload(access_token).get("exp")
+        if not isinstance(exp, (int, float)) or exp <= 0:
+            raise RuntimeError("Codex token endpoint returned no usable expiry")
+        expires_at = int(exp * 1000)
+
+    payload = decode_jwt_payload(id_token) if isinstance(id_token, str) else {}
+    auth_claim = payload.get("https://api.openai.com/auth")
+    auth_claim = auth_claim if isinstance(auth_claim, dict) else {}
+    profile_claim = payload.get("https://api.openai.com/profile")
+    profile_claim = profile_claim if isinstance(profile_claim, dict) else {}
+
+    account_id = auth_claim.get("chatgpt_account_id")
+    if not isinstance(account_id, str) or not account_id.strip():
+        raise RuntimeError("id_token missing chatgpt_account_id; account may not have a ChatGPT subscription")
+    account_id = account_id.strip()
+
+    user_id = auth_claim.get("chatgpt_user_id") or auth_claim.get("user_id")
+    user_id = user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+
+    email = payload.get("email") or profile_claim.get("email")
+    email = email.strip() if isinstance(email, str) and email.strip() else None
+
+    plan_type = auth_claim.get("chatgpt_plan_type")
+    plan_type = plan_type.strip() if isinstance(plan_type, str) and plan_type.strip() else None
+
+    if user_id:
+        account_key = json.dumps([account_id, "user", user_id], separators=(",", ":"))
+    elif email:
+        account_key = json.dumps([account_id, "email", email.lower()], separators=(",", ":"))
+    else:
+        account_key = account_id
+
+    session: dict[str, Any] = {
+        "accessToken": access_token,
+        "refreshToken": refresh_token,
+        "expiresAt": expires_at,
+        "accountId": account_id,
+    }
+    if isinstance(id_token, str) and id_token:
+        session["idToken"] = id_token
+    if email:
+        session["emailAddress"] = email
+    if plan_type:
+        session["planType"] = plan_type
+
+    return account_key, session
+
+
+def save_codex_session(dsh_home: Path, account_key: str, session: dict[str, Any]) -> Path:
+    sub_dir = dsh_home / "plugins" / "subscriptions"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    auth_path = sub_dir / "auth.json"
+    existing, _ = read_json_safe(auth_path)
+    if not isinstance(existing, dict):
+        existing = {}
+    codex_entry = existing.setdefault("codex", {})
+    if not isinstance(codex_entry, dict):
+        codex_entry = {}
+        existing["codex"] = codex_entry
+    accounts = codex_entry.setdefault("accounts", {})
+    if not isinstance(accounts, dict):
+        accounts = {}
+        codex_entry["accounts"] = accounts
+    accounts[account_key] = session
+    codex_entry["default"] = account_key
+
+    backup_file(auth_path)
+    auth_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(auth_path, 0o600)
+    except OSError:
+        pass
+    return auth_path
+
+
+def exchange_codex_code(
+    code: str, verifier: str, redirect_uri: str, proxy_url: str | None
+) -> dict[str, Any]:
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": CODEX_CLIENT_ID,
+            "code_verifier": verifier,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        CODEX_TOKEN_URL,
+        data=form,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": f"dsh-codex-helper/{__version__}",
+        },
+        method="POST",
+    )
+    opener = build_url_opener(proxy_url)
+    with opener.open(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def open_in_browser(url: str, browser: str | None) -> str:
+    """Open OAuth URL in requested browser (edge / chrome / custom path / system default)."""
+    if browser and browser.lower() != "default":
+        key = browser.lower()
+        exe: str | None = None
+        if os.name == "nt" and key in COMMON_WINDOWS_BROWSERS:
+            for candidate in COMMON_WINDOWS_BROWSERS[key]:
+                if candidate.is_file():
+                    exe = str(candidate)
+                    break
+        if exe is None:
+            exe = shutil.which(browser)
+        if exe is None and Path(browser).is_file():
+            exe = browser
+        if exe:
+            subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return exe
+    webbrowser.open(url, new=2)
+    return "system default browser"
+
+
+def cmd_login(
+    dsh_home: Path,
+    explicit_proxy: str | None,
+    browser: str | None,
+    no_browser: bool,
+    timeout_sec: int,
+) -> int:
+    proxy_url = resolve_effective_proxy(dsh_home, explicit_proxy)
+    verifier, challenge = create_pkce_pair()
+    state = _b64url(secrets.token_bytes(24))
+
+    result: dict[str, str | None] = {"code": None, "error": None}
+    done = threading.Event()
+
+    class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != CODEX_CALLBACK_PATH:
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            err = (qs.get("error") or [None])[0]
+            got_state = (qs.get("state") or [None])[0]
+            code = (qs.get("code") or [None])[0]
+            if err:
+                result["error"] = f"OAuth error: {err}"
+            elif got_state != state:
+                result["error"] = "OAuth state mismatch"
+            elif not code:
+                result["error"] = "Missing authorization code in callback"
+            else:
+                result["code"] = code
+
+            ok = result["error"] is None
+            body = OAUTH_SUCCESS_HTML if ok else f"<h1>Login failed</h1><p>{result['error']}</p>"
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body.encode("utf-8"))
+            done.set()
+
+    server: http.server.HTTPServer | None = None
+    bound_port: int | None = None
+    for port in CODEX_CALLBACK_PORTS:
+        try:
+            server = http.server.HTTPServer(("127.0.0.1", port), CallbackHandler)
+            bound_port = port
+            break
+        except OSError:
+            continue
+
+    if server is None or bound_port is None:
+        print(f"Error: Could not bind localhost callback ports {CODEX_CALLBACK_PORTS}.")
+        print("Close any other running Codex/DSH OAuth login flow and try again.")
+        return 1
+
+    redirect_uri = f"http://localhost:{bound_port}{CODEX_CALLBACK_PATH}"
+    auth_url = build_codex_authorize_url(redirect_uri, state, challenge)
+
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        print("=== Codex OAuth Login ===")
+        print(f"Callback : {redirect_uri}")
+        print(f"Proxy    : {proxy_url or '(direct / system env)'}")
+        if no_browser:
+            print("\nOpen this URL in any browser to sign in:")
+            print(auth_url)
+            print("\nIf completing login on another machine, paste the final callback URL below")
+            print("(or wait for local callback):")
+            try:
+                pasted = input("Callback URL (press Enter to wait locally): ").strip()
+            except EOFError:
+                pasted = ""
+            if pasted:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query)
+                if (qs.get("state") or [None])[0] != state:
+                    print("Error: OAuth state mismatch.")
+                    return 1
+                result["code"] = (qs.get("code") or [None])[0]
+                done.set()
+        else:
+            launcher = open_in_browser(auth_url, browser)
+            print(f"Opened authorization page in: {launcher}")
+            print("If the browser did not open, visit this URL manually:")
+            print(auth_url)
+
+        print(f"\nWaiting for OAuth callback (timeout {timeout_sec}s)...")
+        if not done.wait(timeout=timeout_sec):
+            print("Error: Timed out waiting for OAuth callback.")
+            return 1
+        if result["error"]:
+            print(f"Error: {result['error']}")
+            return 1
+        code = result["code"]
+        if not code:
+            print("Error: Did not receive an authorization code.")
+            return 1
+
+        print("Authorization code received. Exchanging for tokens...")
+        tokens = exchange_codex_code(code, verifier, redirect_uri, proxy_url)
+        account_key, session = build_codex_session(tokens)
+        auth_path = save_codex_session(dsh_home, account_key, session)
+        print(
+            f"Success! Logged in as {session.get('emailAddress', '(unknown)')} "
+            f"(plan={session.get('planType', 'unknown')})."
+        )
+        print(f"Saved credentials to: {auth_path} (permissions 0600)")
+        print("Restart DeepSeek Harness if it is already running.")
+        return 0
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        print(f"Token exchange failed: HTTP {exc.code} — {detail}")
+        return 1
+    except Exception as exc:
+        print(f"Login failed: {exc}")
+        return 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Setup & upgrade
+# ---------------------------------------------------------------------------
+
 def build_setup_plan(args: argparse.Namespace, dsh_home: Path) -> dict[str, Any]:
     profiles = args.profiles or discover_profiles(dsh_home) or ["desktop"]
     cli = find_dsh_cli(args.dsh_cli)
@@ -376,6 +748,7 @@ def build_setup_plan(args: argparse.Namespace, dsh_home: Path) -> dict[str, Any]
     plan: dict[str, Any] = {
         "dsh_home": str(dsh_home),
         "dsh_cli": cli,
+        "dsh_installed": bool(cli) or len(discover_profiles(dsh_home)) > 0,
         "profiles": profiles,
         "install_plugin": not args.skip_install,
         "proxy_action": "skip",
@@ -389,6 +762,10 @@ def build_setup_plan(args: argparse.Namespace, dsh_home: Path) -> dict[str, Any]
         },
         "sync_visible_models": args.sync_visible_models,
         "visible_models": args.visible_models or list(DEFAULT_VISIBLE_MODELS),
+        "run_login": args.login,
+        "browser": args.browser,
+        "no_browser": args.no_browser,
+        "login_timeout": args.login_timeout,
     }
     if args.no_proxy:
         plan["proxy_action"] = "disable"
@@ -415,6 +792,11 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
     print(f"DSH Home : {dsh_home}")
     print(f"Profiles : {', '.join(plan['profiles'])}")
 
+    if not plan["dsh_installed"] and plan["install_plugin"]:
+        print_missing_dsh_notice()
+        if apply:
+            return 2
+
     if plan["install_plugin"]:
         cli = plan["dsh_cli"]
         for profile in plan["profiles"]:
@@ -423,7 +805,7 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
             print(f"    Command: {' '.join(cmd)}")
             if apply:
                 if not cli:
-                    print("    Error: dsh CLI not found. Specify --dsh-cli or use --skip-install.")
+                    print_missing_dsh_notice()
                     return 2
                 proc = subprocess.run(cmd, check=False)
                 if proc.returncode != 0:
@@ -496,13 +878,34 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
                 encoding="utf-8",
             )
 
+    if plan["run_login"]:
+        print("\n[5] Launch browser OAuth login for Codex (--login)")
+        if apply:
+            explicit_proxy = (
+                plan["proxy_payload"]["url"]
+                if plan["proxy_action"] == "enable" and plan["proxy_payload"]
+                else None
+            )
+            rc = cmd_login(
+                dsh_home=dsh_home,
+                explicit_proxy=explicit_proxy,
+                browser=plan["browser"],
+                no_browser=plan["no_browser"],
+                timeout_sec=plan["login_timeout"],
+            )
+            if rc != 0:
+                return rc
+
     print("\n=== Next Steps ===")
     if not apply:
         print("Review the plan above and re-run with --apply to execute.")
     else:
         print("1. Restart DeepSeek Harness (desktop app or `dsh web`).")
-        print("2. Open Settings -> Subscriptions -> ChatGPT (Codex) -> Connect and complete OAuth login.")
-        print("3. Run `python setup_dsh_codex.py status` to verify account, cached models, and default model.")
+        if not plan["run_login"]:
+            print(
+                "2. Run `python -B setup_dsh_codex.py login` (or open Settings -> Subscriptions -> Codex -> Connect) to sign in."
+            )
+        print("3. Run `python -B setup_dsh_codex.py status` to verify account, cached models, and default model.")
     return 0
 
 
@@ -511,13 +914,14 @@ def cmd_upgrade(dsh_home: Path, explicit_cli: str | None, profiles: list[str] | 
     cli = find_dsh_cli(explicit_cli)
     mode = "APPLY" if apply else "DRY-RUN (pass --apply to execute)"
     print(f"=== Upgrade {PLUGIN_NAME} [{mode}] ===")
+    if not cli:
+        print_missing_dsh_notice()
+        if apply:
+            return 2
     for profile in target_profiles:
         cmd = [cli or "dsh", "plugin", "--profile", profile, "update", "--latest", PLUGIN_NAME]
         print(f"  - profile={profile}: {' '.join(cmd)}")
         if apply:
-            if not cli:
-                print("    Error: dsh CLI not found. Specify --dsh-cli.")
-                return 2
             proc = subprocess.run(cmd, check=False)
             if proc.returncode != 0:
                 print(f"    Failed with exit code {proc.returncode}")
@@ -529,7 +933,7 @@ def cmd_upgrade(dsh_home: Path, explicit_cli: str | None, profiles: list[str] | 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Inspect, configure, and upgrade Codex integration on DeepSeek Harness via dsh-plugin-subscriptions."
+        description="Inspect, configure, login, and upgrade Codex integration on DeepSeek Harness via dsh-plugin-subscriptions."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--dsh-home", help="DSH home directory (default: $DSH_HOME or ~/.dsh)")
@@ -542,6 +946,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_proxy = sub.add_parser("check-proxy", help="Test HTTP proxy connectivity to auth.openai.com")
     p_proxy.add_argument("--proxy", help="HTTP proxy URL to test (defaults to proxy.json if enabled)")
+
+    p_login = sub.add_parser(
+        "login",
+        help="Run Codex OAuth 2.0 + PKCE login directly from CLI and write auth.json",
+    )
+    p_login.add_argument("--proxy", help="HTTP proxy URL for token exchange (defaults to proxy.json)")
+    p_login.add_argument(
+        "--browser",
+        default="default",
+        help="Browser to open: default, edge, chrome, or full executable path",
+    )
+    p_login.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print authorize URL instead of auto-opening a browser (supports pasting callback URL)",
+    )
+    p_login.add_argument("--timeout", type=int, default=180, help="Callback timeout in seconds (default: 180)")
 
     p_setup = sub.add_parser("setup", help="Install plugin and configure proxy/default model (dry-run by default)")
     p_setup.add_argument(
@@ -573,6 +994,18 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Custom visible model IDs (used with --sync-visible-models)",
     )
+    p_setup.add_argument(
+        "--login",
+        action="store_true",
+        help="Also launch Codex browser OAuth login right after setup completes",
+    )
+    p_setup.add_argument(
+        "--browser",
+        default="default",
+        help="Browser for --login: default, edge, chrome, or full executable path",
+    )
+    p_setup.add_argument("--no-browser", action="store_true", help="Do not auto-open browser during --login")
+    p_setup.add_argument("--login-timeout", type=int, default=180, help="Timeout for --login callback (default: 180)")
     p_setup.add_argument("--apply", action="store_true", help="Apply changes (dry-run if omitted)")
 
     p_upgrade = sub.add_parser("upgrade", help="Upgrade dsh-plugin-subscriptions to latest (dry-run by default)")
@@ -597,6 +1030,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check-proxy":
         return cmd_check_proxy(dsh_home, args.proxy)
+
+    if args.command == "login":
+        return cmd_login(
+            dsh_home=dsh_home,
+            explicit_proxy=args.proxy,
+            browser=args.browser,
+            no_browser=args.no_browser,
+            timeout_sec=args.timeout,
+        )
 
     if args.command == "setup":
         plan = build_setup_plan(args, dsh_home)

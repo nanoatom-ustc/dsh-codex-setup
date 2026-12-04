@@ -2,7 +2,7 @@
 
 > 一键在任意电脑（Windows / macOS / Linux）的 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 上通过 [`dsh-plugin-subscriptions`](https://github.com/V1ki/dsh-plugin-subscriptions) 接入 **ChatGPT (Codex)** 订阅的轻量级工作流与纯 Python 标准库 CLI。
 
-无需 API Key，不依赖本地 Codex CLI 配置；支持**只读脱敏检查**、**代理连通性探测**、**干跑预览（dry-run）**、**自动备份**与**多 Profile 一键配置/升级**。
+无需 API Key，不依赖本地 Codex CLI 配置；支持**缺失 DSH 自动提醒下载**、**只读脱敏检查**、**代理连通性探测**、**干跑预览（dry-run）**、**命令行一键发起浏览器 OAuth 登录写入凭据**、**自动备份**与**多 Profile 升级**。
 
 ---
 
@@ -17,7 +17,7 @@ flowchart LR
   Plugin -.持久化凭据/缓存.-> Local["~/.dsh/plugins/subscriptions/<br/>auth.json / models.json / proxy.json"]
 ```
 
-- **认证方式**：在 DSH 的 **设置 → 订阅** 中完成浏览器 OAuth 2.0 + PKCE 登录，凭据保存在 `~/.dsh/plugins/subscriptions/auth.json`（`desktop` 与 `web` profile 共用），Token 过期前自动刷新。
+- **认证方式**：可通过本脚本 `login` 子命令（或在 DSH 的 **设置 → 订阅** 中）完成浏览器 OAuth 2.0 + PKCE 登录，凭据保存在 `~/.dsh/plugins/subscriptions/auth.json`（`desktop` 与 `web` profile 共用），Token 过期前自动刷新。
 - **网络路由**：支持在 `proxy.json` 中单独指定 HTTP 代理，或跟随 DSH 宿主环境变量（`HTTP_PROXY` / `HTTPS_PROXY`）。
 - **默认模型**：在对应 profile 的 `cordis.patch.yml` 中将 `agent-default-model` 指向 `provider: codex`。
 
@@ -27,7 +27,7 @@ flowchart LR
 
 前置条件：
 - Python `>= 3.10`（纯标准库，**零第三方依赖**）
-- DeepSeek Harness `>= 0.2.0-rc.2`
+- DeepSeek Harness `>= 0.2.0-rc.2`（若未安装，运行脚本会自动提醒并给出官方下载地址：`https://github.com/deepseek-ai/deepseek-harness/releases`）
 - 可访问 `auth.openai.com` 与 `chatgpt.com` 的网络环境（或本地 HTTP 代理）
 
 ### 1. 检查当前电脑状态（只读，自动脱敏）
@@ -35,6 +35,8 @@ flowchart LR
 ```bash
 python -B setup_dsh_codex.py status
 ```
+
+如果本机尚未安装 DeepSeek Harness，脚本会明确提示并输出下载链接；请先下载安装并启动一次 DeepSeek Harness 完成初始化，再继续下一步。
 
 ### 2. 预览配置计划（默认 dry-run，不修改任何文件）
 
@@ -44,13 +46,14 @@ python -B setup_dsh_codex.py setup \
   --proxy http://127.0.0.1:7897 \
   --default-model gpt-6.1-sol \
   --reasoning-effort medium \
-  --sync-visible-models
-
-# 若本机已配全局代理或直连，省略 --proxy 即可：
-python -B setup_dsh_codex.py setup --default-model gpt-6.1-sol --reasoning-effort medium
+  --sync-visible-models \
+  --login \
+  --browser edge
 ```
 
-### 3. 确认无误后执行（修改前自动备份原配置）
+> 若本机已配全局代理或直连，省略 `--proxy` 即可；`--browser` 支持 `default`（默认）、`edge`、`chrome` 或任意浏览器可执行文件路径。
+
+### 3. 确认无误后执行（一键完成安装、配置与拉起浏览器登录）
 
 在上一条命令末尾追加 `--apply`：
 
@@ -60,14 +63,17 @@ python -B setup_dsh_codex.py setup \
   --default-model gpt-6.1-sol \
   --reasoning-effort medium \
   --sync-visible-models \
+  --login \
+  --browser edge \
   --apply
 ```
 
-### 4. 重启 DSH 并完成浏览器 OAuth 登录
+执行 `--login` 时，脚本会自动监听 `localhost:1455`（或 `1457`）回调并拉起浏览器打开 OpenAI OAuth 授权页；你在浏览器确认登录授权后，脚本自动换票写入 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），**无需再手动打开 DSH 的「设置 → 订阅 → 连接」**。最后重启 DSH 即可使用。
 
-1. 完全退出并重新启动 DeepSeek Harness（桌面版或 `dsh web`）。
-2. 打开 **设置 → 订阅**，在 **ChatGPT (Codex)** 处点击 **连接** 完成浏览器登录。
-3. 再次运行 `python -B setup_dsh_codex.py status` 确认账号、模型缓存与默认模型均已生效。
+> 也可以随时单独运行登录命令：
+> ```bash
+> python -B setup_dsh_codex.py login --browser edge
+> ```
 
 ---
 
@@ -75,9 +81,10 @@ python -B setup_dsh_codex.py setup \
 
 | 命令 | 说明 |
 |---|---|
-| `python -B setup_dsh_codex.py status [--json]` | 只读核验 DSH CLI、profile 插件版本、脱敏后的 Codex 账号状态、代理与模型列表 |
+| `python -B setup_dsh_codex.py status [--json]` | 只读核验 DSH 是否已安装、profile 插件版本、脱敏后的 Codex 账号状态、代理与模型列表 |
 | `python -B setup_dsh_codex.py check-proxy [--proxy URL]` | 测试代理到 `https://auth.openai.com/.well-known/openid-configuration` 的连通性 |
-| `python -B setup_dsh_codex.py setup [选项] [--apply]` | 安装插件、配置代理、幂等更新 `cordis.patch.yml` 默认模型与可选可见模型列表 |
+| `python -B setup_dsh_codex.py login [--browser edge\|chrome\|default] [--no-browser]` | 直接从 CLI 发起 Codex OAuth 2.0 + PKCE 登录并写入 `auth.json`（免去手动点 DSH 设置页） |
+| `python -B setup_dsh_codex.py setup [选项] [--login] [--apply]` | 安装插件、配置代理、幂等更新 `cordis.patch.yml` 默认模型与可选可见模型列表 |
 | `python -B setup_dsh_codex.py upgrade [--profiles ...] [--apply]` | 将指定或全部 profile 中的 `dsh-plugin-subscriptions` 升级到最新版本 |
 
 常用选项：
@@ -85,7 +92,7 @@ python -B setup_dsh_codex.py setup \
 - `--dsh-cli <PATH>`：当 `dsh` 不在系统 `PATH` 中时显式指定路径（Windows 桌面版常见为 `<安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 - `--profiles desktop web`：指定要配置的 profile（默认自动探测 `~/.dsh/profiles/` 下已有 profile）。
 - `--no-proxy`：关闭插件独立代理，改由 DSH 宿主环境变量控制。
-- `--skip-install` / `--skip-default-model`：按需跳过插件安装或默认模型写入。
+- `--no-browser`：无浏览器/SSH 远程机模式，仅打印授权链接并支持粘贴回调 URL 完成换票。
 
 完整手工操作步骤、无浏览器环境兜底与排错手册，请参阅 **[GUIDE.md](GUIDE.md)**。
 
@@ -95,7 +102,7 @@ python -B setup_dsh_codex.py setup \
 
 1. **严格脱敏**：`status` 命令永不输出 `accessToken`、`refreshToken`、`idToken` 或代理密码；`.gitignore` 默认忽略 `auth.json`、`proxy.json` 与备份文件。
 2. **默认 Dry-Run + 改前备份**：`setup` 与 `upgrade` 默认仅打印执行计划，显式传入 `--apply` 才执行；修改配置文件前会自动生成 `.bak-<时间戳>` 备份。
-3. **独立 OAuth 优先**：多台设备请各自走浏览器 OAuth 登录，避免复制同一份 `auth.json` 触发 OpenAI `refresh_token_reused` 冲突。
+3. **浏览器登录安全边界**：`login` 子命令仅负责起回调服务、拉起浏览器与回调换票，不收集账号密码，也不绕过 2FA 或人机校验；多台设备请各自完成 OAuth 登录，避免复制 `auth.json` 触发 `refresh_token_reused`。
 
 ---
 

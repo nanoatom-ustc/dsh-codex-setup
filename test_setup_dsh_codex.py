@@ -1,11 +1,23 @@
+import base64
 import io
 import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import setup_dsh_codex as mod
+
+
+def make_fake_jwt(payload: dict) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    body = (
+        base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8"))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return f"{header}.{body}.signature"
 
 
 class TestSetupDshCodex(unittest.TestCase):
@@ -108,6 +120,22 @@ class TestSetupDshCodex(unittest.TestCase):
         self.assertEqual(parsed["proxy"]["password"], "***")
         self.assertEqual(parsed["profiles"][0]["plugin_installed_version"], "0.9.16")
 
+    def test_missing_dsh_prints_download_reminder(self) -> None:
+        empty_home = Path(self.tmp.name) / "nonexistent-dsh"
+        buf = io.StringIO()
+        with mock.patch.object(mod, "find_dsh_cli", return_value=None):
+            with redirect_stdout(buf):
+                rc = mod.main(["--dsh-home", str(empty_home), "status"])
+        self.assertEqual(rc, 0)
+        self.assertIn(mod.DSH_RELEASES_URL, buf.getvalue())
+
+        buf2 = io.StringIO()
+        with mock.patch.object(mod, "find_dsh_cli", return_value=None):
+            with redirect_stdout(buf2):
+                rc2 = mod.main(["--dsh-home", str(empty_home), "setup", "--apply"])
+        self.assertEqual(rc2, 2)
+        self.assertIn(mod.DSH_RELEASES_URL, buf2.getvalue())
+
     def test_setup_dry_run_does_not_modify_files(self) -> None:
         proxy_path = self.dsh_home / "plugins" / "subscriptions" / "proxy.json"
         patch_path = self.dsh_home / "profiles" / "desktop" / "cordis.patch.yml"
@@ -123,11 +151,13 @@ class TestSetupDshCodex(unittest.TestCase):
                     "--skip-install",
                     "--proxy",
                     "http://127.0.0.1:7897",
+                    "--login",
                 ]
             )
         self.assertEqual(rc, 0)
         self.assertFalse(proxy_path.exists())
         self.assertEqual(patch_path.read_text(encoding="utf-8"), before_patch)
+        self.assertIn("Launch browser OAuth login", buf.getvalue())
 
     def test_setup_without_proxy_leaves_proxy_untouched(self) -> None:
         proxy_path = self.dsh_home / "plugins" / "subscriptions" / "proxy.json"
@@ -198,6 +228,44 @@ class TestSetupDshCodex(unittest.TestCase):
             settings_data["providers"]["codex"]["visibleModels"],
             ["gpt-6.2-sol", "gpt-6.1-sol"],
         )
+
+    def test_build_and_save_codex_session_matches_plugin_schema(self) -> None:
+        id_token = make_fake_jwt(
+            {
+                "email": "alice@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct-uuid-123",
+                    "chatgpt_user_id": "user-xyz-789",
+                    "chatgpt_plan_type": "prolite",
+                },
+            }
+        )
+        access_token = make_fake_jwt({"exp": 4102444800})
+        key, session = mod.build_codex_session(
+            {
+                "access_token": access_token,
+                "refresh_token": "rt.fake.refresh",
+                "id_token": id_token,
+                "expires_in": 3600,
+            }
+        )
+        self.assertEqual(key, '["acct-uuid-123","user","user-xyz-789"]')
+        self.assertEqual(session["accountId"], "acct-uuid-123")
+        self.assertEqual(session["emailAddress"], "alice@example.com")
+        self.assertEqual(session["planType"], "prolite")
+
+        auth_path = mod.save_codex_session(self.dsh_home, key, session)
+        saved = json.loads(auth_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["codex"]["default"], key)
+        self.assertIn(key, saved["codex"]["accounts"])
+
+    def test_build_codex_authorize_url(self) -> None:
+        verifier, challenge = mod.create_pkce_pair()
+        self.assertGreater(len(verifier), 30)
+        url = mod.build_codex_authorize_url("http://localhost:1455/auth/callback", "st123", challenge)
+        self.assertIn("https://auth.openai.com/oauth/authorize?", url)
+        self.assertIn("code_challenge_method=S256", url)
+        self.assertIn("originator=codex_cli_rs", url)
 
     def test_upgrade_dry_run(self) -> None:
         buf = io.StringIO()
