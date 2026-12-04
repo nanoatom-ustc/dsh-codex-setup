@@ -2,7 +2,7 @@
 
 > 一键在任意电脑（Windows / macOS / Linux）的 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 上通过 [`dsh-plugin-subscriptions`](https://github.com/V1ki/dsh-plugin-subscriptions) 接入 **ChatGPT (Codex)** 订阅的轻量级工作流与纯 Python 标准库 CLI。
 
-无需 API Key，不依赖本地 Codex CLI 配置；支持**缺失 DSH 自动提醒下载**、**只读脱敏检查**、**代理连通性探测**、**干跑预览（dry-run）**、**命令行一键发起浏览器 OAuth 登录写入凭据**、**自动备份**与**多 Profile 升级**。
+无需 API Key，不依赖本地 Codex CLI 配置；支持**缺失 DSH / ego(lite) 自动提醒下载**、**只读脱敏检查**、**代理连通性探测**、**干跑预览（dry-run）**、**默认使用 [ego(lite)](https://lite.ego.app/) 浏览器发起 OAuth 登录写入凭据**、**自动备份**与**多 Profile 升级**。
 
 ---
 
@@ -28,6 +28,7 @@ flowchart LR
 前置条件：
 - Python `>= 3.10`（纯标准库，**零第三方依赖**）
 - DeepSeek Harness `>= 0.2.0-rc.2`（若未安装，运行脚本会自动提醒并给出官方下载地址：`https://github.com/deepseek-ai/deepseek-harness/releases`）
+- **[ego(lite)](https://lite.ego.app/) 浏览器**（默认用于 OAuth 登录，方便继承已有浏览器登录态并与 AI Agent 协同；若未安装，脚本会自动提醒下载或 `winget install -e --id CitroLabs.EgoLite`，并可按需回退到系统默认浏览器）
 - 可访问 `auth.openai.com` 与 `chatgpt.com` 的网络环境（或本地 HTTP 代理）
 
 ### 1. 检查当前电脑状态（只读，自动脱敏）
@@ -38,7 +39,7 @@ python -B setup_dsh_codex.py status
 
 如果本机尚未安装 DeepSeek Harness，脚本会明确提示并输出下载链接；请先下载安装并启动一次 DeepSeek Harness 完成初始化，再继续下一步。
 
-### 2. 预览配置计划（默认 dry-run，不修改任何文件）
+### 2. 预览配置计划（默认 dry-run，默认使用 `egolite` 浏览器）
 
 ```bash
 # 如需为插件单独配置 HTTP 代理（例如 Clash 本地端口 7897）：
@@ -47,13 +48,12 @@ python -B setup_dsh_codex.py setup \
   --default-model gpt-6.1-sol \
   --reasoning-effort medium \
   --sync-visible-models \
-  --login \
-  --browser edge
+  --login
 ```
 
-> 若本机已配全局代理或直连，省略 `--proxy` 即可；`--browser` 支持 `default`（默认）、`edge`、`chrome` 或任意浏览器可执行文件路径。
+> 若本机已配全局代理或直连，省略 `--proxy` 即可；`--browser` 默认为 `egolite`（也支持 `default`、`edge`、`chrome` 或任意浏览器可执行文件路径）。
 
-### 3. 确认无误后执行（一键完成安装、配置与拉起浏览器登录）
+### 3. 确认无误后执行（一键完成安装、配置与拉起 ego(lite) 登录）
 
 在上一条命令末尾追加 `--apply`：
 
@@ -64,15 +64,14 @@ python -B setup_dsh_codex.py setup \
   --reasoning-effort medium \
   --sync-visible-models \
   --login \
-  --browser edge \
   --apply
 ```
 
-执行 `--login` 时，脚本会自动监听 `localhost:1455`（或 `1457`）回调并拉起浏览器打开 OpenAI OAuth 授权页；你在浏览器确认登录授权后，脚本自动换票写入 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），**无需再手动打开 DSH 的「设置 → 订阅 → 连接」**。最后重启 DSH 即可使用。
+执行 `--login` 时，脚本会自动监听 `localhost:1455`（或 `1457`）回调并默认拉起 **ego(lite)** 打开 OpenAI OAuth 授权页（若本机未安装 ego(lite)，会自动打印安装提醒并回退到系统默认浏览器）；你在浏览器确认登录授权后，脚本自动换票写入 `~/.dsh/plugins/subscriptions/auth.json`（权限 `0600`），**无需再手动打开 DSH 的「设置 → 订阅 → 连接」**。最后重启 DSH 即可使用。
 
-> 也可以随时单独运行登录命令：
+> 也可以随时单独运行登录命令（默认使用 ego(lite)）：
 > ```bash
-> python -B setup_dsh_codex.py login --browser edge
+> python -B setup_dsh_codex.py login
 > ```
 
 ---
@@ -81,9 +80,9 @@ python -B setup_dsh_codex.py setup \
 
 | 命令 | 说明 |
 |---|---|
-| `python -B setup_dsh_codex.py status [--json]` | 只读核验 DSH 是否已安装、profile 插件版本、脱敏后的 Codex 账号状态、代理与模型列表 |
+| `python -B setup_dsh_codex.py status [--json]` | 只读核验 DSH 与 ego(lite) 是否已安装、profile 插件版本、脱敏后的 Codex 账号状态、代理与模型列表 |
 | `python -B setup_dsh_codex.py check-proxy [--proxy URL]` | 测试代理到 `https://auth.openai.com/.well-known/openid-configuration` 的连通性 |
-| `python -B setup_dsh_codex.py login [--browser edge\|chrome\|default] [--no-browser]` | 直接从 CLI 发起 Codex OAuth 2.0 + PKCE 登录并写入 `auth.json`（免去手动点 DSH 设置页） |
+| `python -B setup_dsh_codex.py login [--browser egolite\|default\|edge\|chrome] [--no-browser]` | 直接从 CLI 发起 Codex OAuth 2.0 + PKCE 登录并写入 `auth.json`（默认使用 ego(lite)） |
 | `python -B setup_dsh_codex.py setup [选项] [--login] [--apply]` | 安装插件、配置代理、幂等更新 `cordis.patch.yml` 默认模型与可选可见模型列表 |
 | `python -B setup_dsh_codex.py upgrade [--profiles ...] [--apply]` | 将指定或全部 profile 中的 `dsh-plugin-subscriptions` 升级到最新版本 |
 

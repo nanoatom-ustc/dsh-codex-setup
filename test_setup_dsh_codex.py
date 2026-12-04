@@ -123,18 +123,62 @@ class TestSetupDshCodex(unittest.TestCase):
     def test_missing_dsh_prints_download_reminder(self) -> None:
         empty_home = Path(self.tmp.name) / "nonexistent-dsh"
         buf = io.StringIO()
-        with mock.patch.object(mod, "find_dsh_cli", return_value=None):
+        with (
+            mock.patch.object(mod, "find_dsh_cli", return_value=None),
+            mock.patch.object(
+                mod,
+                "find_egolite",
+                return_value={"installed": False, "browser_exe": None, "cli_path": None},
+            ),
+        ):
             with redirect_stdout(buf):
                 rc = mod.main(["--dsh-home", str(empty_home), "status"])
         self.assertEqual(rc, 0)
         self.assertIn(mod.DSH_RELEASES_URL, buf.getvalue())
+        self.assertIn(mod.EGOLITE_DOWNLOAD_URL, buf.getvalue())
+        self.assertIn(mod.EGOLITE_WINGET_CMD, buf.getvalue())
 
         buf2 = io.StringIO()
-        with mock.patch.object(mod, "find_dsh_cli", return_value=None):
+        with (
+            mock.patch.object(mod, "find_dsh_cli", return_value=None),
+            mock.patch.object(
+                mod,
+                "find_egolite",
+                return_value={"installed": False, "browser_exe": None, "cli_path": None},
+            ),
+        ):
             with redirect_stdout(buf2):
                 rc2 = mod.main(["--dsh-home", str(empty_home), "setup", "--apply"])
         self.assertEqual(rc2, 2)
         self.assertIn(mod.DSH_RELEASES_URL, buf2.getvalue())
+
+    def test_open_in_browser_defaults_to_egolite_and_falls_back_with_notice(self) -> None:
+        with (
+            mock.patch.object(
+                mod,
+                "find_egolite",
+                return_value={"installed": True, "browser_exe": "/opt/ego/ego", "cli_path": None},
+            ),
+            mock.patch.object(mod.subprocess, "Popen") as mock_popen,
+        ):
+            launched = mod.open_in_browser("https://example.com/auth", None)
+        self.assertEqual(launched, "/opt/ego/ego")
+        mock_popen.assert_called_once()
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(
+                mod,
+                "find_egolite",
+                return_value={"installed": False, "browser_exe": None, "cli_path": None},
+            ),
+            mock.patch.object(mod.webbrowser, "open") as mock_wb,
+            redirect_stdout(buf),
+        ):
+            launched2 = mod.open_in_browser("https://example.com/auth", "egolite")
+        self.assertIn("fallback", launched2)
+        self.assertIn(mod.EGOLITE_DOWNLOAD_URL, buf.getvalue())
+        mock_wb.assert_called_once_with("https://example.com/auth", new=2)
 
     def test_setup_dry_run_does_not_modify_files(self) -> None:
         proxy_path = self.dsh_home / "plugins" / "subscriptions" / "proxy.json"
@@ -157,7 +201,7 @@ class TestSetupDshCodex(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(proxy_path.exists())
         self.assertEqual(patch_path.read_text(encoding="utf-8"), before_patch)
-        self.assertIn("Launch browser OAuth login", buf.getvalue())
+        self.assertIn("Launch OAuth login for Codex via browser=egolite", buf.getvalue())
 
     def test_setup_without_proxy_leaves_proxy_untouched(self) -> None:
         proxy_path = self.dsh_home / "plugins" / "subscriptions" / "proxy.json"

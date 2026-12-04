@@ -29,12 +29,17 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 PLUGIN_NAME = "dsh-plugin-subscriptions"
 DSH_REPO_URL = "https://github.com/deepseek-ai/deepseek-harness"
 DSH_RELEASES_URL = "https://github.com/deepseek-ai/deepseek-harness/releases"
 
+EGOLITE_DOWNLOAD_URL = "https://lite.ego.app/"
+EGOLITE_REPO_URL = "https://github.com/citrolabs/ego-lite"
+EGOLITE_WINGET_CMD = "winget install -e --id CitroLabs.EgoLite"
+
+DEFAULT_BROWSER = "egolite"
 DEFAULT_PROXY_BYPASS = ["localhost", "127.0.0.1"]
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_REASONING_EFFORT = "medium"
@@ -61,6 +66,12 @@ COMMON_WINDOWS_DSH_CLI_PATHS = [
 ]
 
 COMMON_WINDOWS_BROWSERS: dict[str, list[Path]] = {
+    "egolite": [
+        Path(r"C:\Program Files\Citro Labs\ego lite\Application\ego.exe"),
+        Path(r"C:\Program Files (x86)\Citro Labs\ego lite\Application\ego.exe"),
+        Path.home() / r"AppData\Local\Programs\ego-lite\ego.exe",
+        Path.home() / r"AppData\Local\Citro Labs\ego lite\Application\ego.exe",
+    ],
     "edge": [
         Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
         Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
@@ -71,6 +82,11 @@ COMMON_WINDOWS_BROWSERS: dict[str, list[Path]] = {
         Path.home() / r"AppData\Local\Google\Chrome\Application\chrome.exe",
     ],
 }
+
+COMMON_MACOS_EGOLITE_PATHS = [
+    Path("/Applications/ego lite.app/Contents/MacOS/ego"),
+    Path("/Applications/ego.app/Contents/MacOS/ego"),
+]
 
 OAUTH_SUCCESS_HTML = (
     "<!doctype html><html><head><meta charset='utf-8'><title>Login successful</title></head>"
@@ -104,12 +120,44 @@ def find_dsh_cli(explicit: str | None = None) -> str | None:
     return None
 
 
+def find_egolite() -> dict[str, Any]:
+    """Detect ego(lite) browser executable and `ego-browser` CLI."""
+    cli_path = shutil.which("ego-browser")
+    browser_exe = shutil.which("ego") or shutil.which("egolite")
+    if browser_exe is None:
+        if os.name == "nt":
+            for candidate in COMMON_WINDOWS_BROWSERS["egolite"]:
+                if candidate.is_file():
+                    browser_exe = str(candidate)
+                    break
+        elif sys.platform == "darwin":
+            for candidate in COMMON_MACOS_EGOLITE_PATHS:
+                if candidate.is_file():
+                    browser_exe = str(candidate)
+                    break
+    return {
+        "installed": bool(browser_exe or cli_path),
+        "browser_exe": browser_exe,
+        "cli_path": cli_path,
+    }
+
+
 def print_missing_dsh_notice() -> None:
     print("\n[!] DeepSeek Harness (DSH) does not appear to be installed on this machine.")
     print(f"    Download latest release : {DSH_RELEASES_URL}")
     print(f"    Project homepage        : {DSH_REPO_URL}")
     print("    After installing, launch DeepSeek Harness once to initialize ~/.dsh,")
     print("    then re-run this script (or pass --dsh-cli <path-to-dsh>).")
+
+
+def print_missing_egolite_notice() -> None:
+    print("\n[!] ego(lite) browser does not appear to be installed on this machine.")
+    print(f"    Download ego(lite)      : {EGOLITE_DOWNLOAD_URL}")
+    print(f"    GitHub repository       : {EGOLITE_REPO_URL}")
+    print(f"    Windows Winget install  : {EGOLITE_WINGET_CMD}")
+    print("    Recommended: install ego(lite) and import your browser logins on first launch")
+    print("    so AI agents and `login` can work seamlessly with your authenticated session.")
+    print("    (To use another browser right now, pass --browser default / edge / chrome.)")
 
 
 def read_json_safe(path: Path) -> tuple[Any | None, str | None]:
@@ -294,6 +342,7 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
     profiles = discover_profiles(dsh_home)
     profile_infos = [inspect_profile(dsh_home, name) for name in profiles]
     dsh_cli = find_dsh_cli(explicit_cli)
+    egolite = find_egolite()
 
     proxy_data, proxy_err = read_json_safe(sub_dir / "proxy.json")
     if isinstance(proxy_data, dict):
@@ -325,6 +374,10 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
         "dsh_cli": dsh_cli,
         "dsh_installed": bool(dsh_cli) or len(profile_infos) > 0,
         "dsh_download_url": DSH_RELEASES_URL,
+        "egolite": {
+            **egolite,
+            "download_url": EGOLITE_DOWNLOAD_URL,
+        },
         "profiles": profile_infos,
         "auth": inspect_codex_auth(dsh_home),
         "proxy": proxy_safe,
@@ -335,10 +388,16 @@ def collect_status(dsh_home: Path, explicit_cli: str | None = None) -> dict[str,
 
 
 def print_status(status: dict[str, Any]) -> None:
-    print(f"DSH Home : {status['dsh_home']}")
-    print(f"DSH CLI  : {status['dsh_cli'] or '(not detected)'}")
+    print(f"DSH Home  : {status['dsh_home']}")
+    print(f"DSH CLI   : {status['dsh_cli'] or '(not detected)'}")
+    egolite = status["egolite"]
+    ego_desc = egolite["browser_exe"] or egolite["cli_path"] or "(not detected)"
+    print(f"Ego(lite) : {ego_desc}")
+
     if not status.get("dsh_installed"):
         print_missing_dsh_notice()
+    if not egolite.get("installed"):
+        print_missing_egolite_notice()
 
     print("\n[Profiles]")
     if not status["profiles"]:
@@ -591,9 +650,23 @@ def exchange_codex_code(
 
 
 def open_in_browser(url: str, browser: str | None) -> str:
-    """Open OAuth URL in requested browser (edge / chrome / custom path / system default)."""
-    if browser and browser.lower() != "default":
-        key = browser.lower()
+    """Open OAuth URL in requested browser (egolite by default; edge / chrome / custom / default)."""
+    choice = (browser or DEFAULT_BROWSER).strip()
+    key = choice.lower()
+
+    if key in {"egolite", "ego", "ego-lite"}:
+        ego = find_egolite()
+        if ego["browser_exe"]:
+            subprocess.Popen(
+                [ego["browser_exe"], url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            return ego["browser_exe"]
+        print_missing_egolite_notice()
+        print("Falling back to system default browser for this login...")
+        webbrowser.open(url, new=2)
+        return "system default browser (fallback)"
+
+    if key != "default":
         exe: str | None = None
         if os.name == "nt" and key in COMMON_WINDOWS_BROWSERS:
             for candidate in COMMON_WINDOWS_BROWSERS[key]:
@@ -601,12 +674,13 @@ def open_in_browser(url: str, browser: str | None) -> str:
                     exe = str(candidate)
                     break
         if exe is None:
-            exe = shutil.which(browser)
-        if exe is None and Path(browser).is_file():
-            exe = browser
+            exe = shutil.which(choice)
+        if exe is None and Path(choice).is_file():
+            exe = choice
         if exe:
             subprocess.Popen([exe, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return exe
+
     webbrowser.open(url, new=2)
     return "system default browser"
 
@@ -681,7 +755,7 @@ def cmd_login(
         print(f"Callback : {redirect_uri}")
         print(f"Proxy    : {proxy_url or '(direct / system env)'}")
         if no_browser:
-            print("\nOpen this URL in any browser to sign in:")
+            print("\nOpen this URL in ego(lite) or any browser to sign in:")
             print(auth_url)
             print("\nIf completing login on another machine, paste the final callback URL below")
             print("(or wait for local callback):")
@@ -744,11 +818,13 @@ def cmd_login(
 def build_setup_plan(args: argparse.Namespace, dsh_home: Path) -> dict[str, Any]:
     profiles = args.profiles or discover_profiles(dsh_home) or ["desktop"]
     cli = find_dsh_cli(args.dsh_cli)
+    egolite = find_egolite()
 
     plan: dict[str, Any] = {
         "dsh_home": str(dsh_home),
         "dsh_cli": cli,
         "dsh_installed": bool(cli) or len(discover_profiles(dsh_home)) > 0,
+        "egolite": egolite,
         "profiles": profiles,
         "install_plugin": not args.skip_install,
         "proxy_action": "skip",
@@ -791,11 +867,15 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
     print(f"=== DSH Codex Setup Plan [{mode}] ===")
     print(f"DSH Home : {dsh_home}")
     print(f"Profiles : {', '.join(plan['profiles'])}")
+    print(f"Browser  : {plan['browser']} (egolite_installed={plan['egolite']['installed']})")
 
     if not plan["dsh_installed"] and plan["install_plugin"]:
         print_missing_dsh_notice()
         if apply:
             return 2
+
+    if plan["browser"].lower() in {"egolite", "ego", "ego-lite"} and not plan["egolite"]["installed"]:
+        print_missing_egolite_notice()
 
     if plan["install_plugin"]:
         cli = plan["dsh_cli"]
@@ -879,7 +959,7 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
             )
 
     if plan["run_login"]:
-        print("\n[5] Launch browser OAuth login for Codex (--login)")
+        print(f"\n[5] Launch OAuth login for Codex via browser={plan['browser']} (--login)")
         if apply:
             explicit_proxy = (
                 plan["proxy_payload"]["url"]
@@ -903,7 +983,7 @@ def execute_setup(plan: dict[str, Any], apply: bool) -> int:
         print("1. Restart DeepSeek Harness (desktop app or `dsh web`).")
         if not plan["run_login"]:
             print(
-                "2. Run `python -B setup_dsh_codex.py login` (or open Settings -> Subscriptions -> Codex -> Connect) to sign in."
+                "2. Run `python -B setup_dsh_codex.py login` (uses ego(lite) by default) to sign in."
             )
         print("3. Run `python -B setup_dsh_codex.py status` to verify account, cached models, and default model.")
     return 0
@@ -933,7 +1013,7 @@ def cmd_upgrade(dsh_home: Path, explicit_cli: str | None, profiles: list[str] | 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Inspect, configure, login, and upgrade Codex integration on DeepSeek Harness via dsh-plugin-subscriptions."
+        description="Inspect, configure, login (ego(lite) by default), and upgrade Codex on DeepSeek Harness."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--dsh-home", help="DSH home directory (default: $DSH_HOME or ~/.dsh)")
@@ -941,7 +1021,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="Read-only inspection of DSH Codex status (tokens redacted)")
+    p_status = sub.add_parser("status", help="Read-only inspection of DSH, ego(lite), and Codex status")
     p_status.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_proxy = sub.add_parser("check-proxy", help="Test HTTP proxy connectivity to auth.openai.com")
@@ -949,13 +1029,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser(
         "login",
-        help="Run Codex OAuth 2.0 + PKCE login directly from CLI and write auth.json",
+        help="Run Codex OAuth 2.0 + PKCE login directly from CLI and write auth.json (defaults to ego(lite))",
     )
     p_login.add_argument("--proxy", help="HTTP proxy URL for token exchange (defaults to proxy.json)")
     p_login.add_argument(
         "--browser",
-        default="default",
-        help="Browser to open: default, edge, chrome, or full executable path",
+        default=DEFAULT_BROWSER,
+        help=f"Browser to open: egolite (default), edge, chrome, default, or full executable path",
     )
     p_login.add_argument(
         "--no-browser",
@@ -997,12 +1077,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument(
         "--login",
         action="store_true",
-        help="Also launch Codex browser OAuth login right after setup completes",
+        help="Also launch Codex OAuth login right after setup completes (uses ego(lite) by default)",
     )
     p_setup.add_argument(
         "--browser",
-        default="default",
-        help="Browser for --login: default, edge, chrome, or full executable path",
+        default=DEFAULT_BROWSER,
+        help="Browser for --login: egolite (default), edge, chrome, default, or full executable path",
     )
     p_setup.add_argument("--no-browser", action="store_true", help="Do not auto-open browser during --login")
     p_setup.add_argument("--login-timeout", type=int, default=180, help="Timeout for --login callback (default: 180)")
